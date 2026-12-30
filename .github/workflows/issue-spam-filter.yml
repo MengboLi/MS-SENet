@@ -1,0 +1,121 @@
+name: Issue Spam Filter
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  check-issue-author:
+    name: Check Issue Author
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event.issue.author_association != 'OWNER' &&
+      github.event.issue.author_association != 'COLLABORATOR' &&
+      github.event.issue.author_association != 'MEMBER' &&
+      github.event.issue.user.login != github.repository_owner
+    steps:
+      - name: Check author account and filter spam issues
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const issue = context.payload.issue;
+            if (!issue || !issue.user || !issue.user.login) {
+              core.warning('Missing issue or author information in event payload; skipping.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const username = issue.user.login;
+            const authorAssociation = issue.author_association;
+
+            // Allow repository owner, collaborators, and organization members directly.
+            const trustedAssociations = new Set(['OWNER', 'COLLABORATOR', 'MEMBER']);
+            if (
+              trustedAssociations.has(authorAssociation) ||
+              username.toLowerCase() === owner.toLowerCase()
+            ) {
+              core.info(
+                `Author @${username} (${authorAssociation}) is trusted; allowing issue #${issue.number}.`
+              );
+              return;
+            }
+
+            const { data: user } = await github.rest.users.getByUsername({
+              username,
+            });
+
+            const createdAtMs = Date.parse(user.created_at);
+            if (!Number.isFinite(createdAtMs)) {
+              core.setFailed(
+                `Invalid created_at timestamp for @${username}: ${user.created_at}`
+              );
+              return;
+            }
+
+            if (
+              typeof user.public_repos !== 'number' ||
+              typeof user.followers !== 'number'
+            ) {
+              core.setFailed(
+                `Unexpected profile counts for @${username}: public_repos=${user.public_repos}, followers=${user.followers}`
+              );
+              return;
+            }
+
+            const MS_PER_DAY = 24 * 60 * 60 * 1000;
+            const MIN_ACCOUNT_AGE_DAYS = 30;
+            const accountAgeDays = (Date.now() - createdAtMs) / MS_PER_DAY;
+            const isNewAccount = accountAgeDays < MIN_ACCOUNT_AGE_DAYS;
+            const hasNoPublicActivity =
+              user.public_repos === 0 && user.followers === 0;
+
+            core.info(
+              `Checked @${username} (association=${authorAssociation}): ` +
+                `age=${accountAgeDays.toFixed(2)}d, ` +
+                `public_repos=${user.public_repos}, ` +
+                `followers=${user.followers}`
+            );
+
+            if (!isNewAccount && !hasNoPublicActivity) {
+              core.info(
+                `Author @${username} passed account checks; keeping issue #${issue.number} open.`
+              );
+              return;
+            }
+
+            const reasons = [];
+            if (isNewAccount) {
+              reasons.push(
+                `account age ${accountAgeDays.toFixed(2)} days (< ${MIN_ACCOUNT_AGE_DAYS} days)`
+              );
+            }
+            if (hasNoPublicActivity) {
+              reasons.push('0 public repositories and 0 followers');
+            }
+
+            core.info(
+              `Closing and locking issue #${issue.number} by @${username}: ${reasons.join('; ')}.`
+            );
+
+            await github.rest.issues.update({
+              owner,
+              repo,
+              issue_number: issue.number,
+              state: 'closed',
+              state_reason: 'not_planned',
+            });
+
+            await github.rest.issues.lock({
+              owner,
+              repo,
+              issue_number: issue.number,
+              lock_reason: 'spam',
+            });
+
+            core.info(
+              `Issue #${issue.number} closed (not_planned) and locked (spam).`
+            );
